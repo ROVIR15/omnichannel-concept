@@ -349,6 +349,7 @@ export async function listShopifyInventory(orgId: string): Promise<ShopifyInvent
 export interface ShopifyOrder {
   id: number; name: string; createdAt: string; financialStatus: string;
   fulfillmentStatus: string; totalPrice: string; customerName: string;
+  tracking: { company: string | null; number: string | null; url: string | null }[];
 }
 
 const ORDERS_QUERY = `
@@ -360,6 +361,7 @@ const ORDERS_QUERY = `
           displayFinancialStatus displayFulfillmentStatus
           totalPriceSet { shopMoney { amount } }
           customer { firstName lastName }
+          fulfillments(first: 5) { trackingInfo(first: 5) { company number url } }
         }
       }
     }
@@ -376,6 +378,11 @@ export async function listShopifyOrders(orgId: string): Promise<ShopifyOrder[]> 
     fulfillmentStatus: o.displayFulfillmentStatus ? String(o.displayFulfillmentStatus).toLowerCase() : "unfulfilled",
     totalPrice: Number(o.totalPriceSet?.shopMoney?.amount ?? 0).toFixed(2),
     customerName: o.customer ? `${o.customer.firstName ?? ""} ${o.customer.lastName ?? ""}`.trim() : "",
+    tracking: (o.fulfillments ?? []).flatMap((f: any) => f.trackingInfo ?? []).map((t: any) => ({
+      company: t.company || null,
+      number: t.number || null,
+      url: t.url || null,
+    })),
   }));
 }
 

@@ -392,6 +392,14 @@
         label: 'Orders', columns: [
           { key: 'name', label: 'Order' }, { key: 'customerName', label: 'Customer' },
           { key: 'financialStatus', label: 'Payment' }, { key: 'fulfillmentStatus', label: 'Fulfillment' },
+          {
+            key: 'tracking', label: 'Tracking',
+            render: p => (p.tracking || []).length
+              ? p.tracking.map(t => t.url
+                ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.number || t.company || 'track')}</a>`
+                : esc([t.company, t.number].filter(Boolean).join(' ') || '—')).join('<br>')
+              : '—',
+          },
           { key: 'totalPrice', label: 'Total', num: true }, { key: 'createdAt', label: 'Placed', fmt: v => new Date(v).toLocaleString() },
         ]
       },
