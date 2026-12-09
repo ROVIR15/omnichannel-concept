@@ -36,8 +36,11 @@ import {
 import {
   completeShopifyOAuth,
   disconnectShopify,
+  listShopifyBlogPosts,
+  listShopifyCatalog,
   listShopifyContent,
   listShopifyCustomers,
+  listShopifyDiscounts,
   listShopifyInventory,
   listShopifyOrders,
   listShopifyPolicies,
@@ -686,8 +689,11 @@ const server = Bun.serve({
       customers: listShopifyCustomers,
       content: listShopifyContent,
       policies: listShopifyPolicies,
+      discounts: listShopifyDiscounts,
+      blogPosts: listShopifyBlogPosts,
+      catalog: listShopifyCatalog,
     };
-    const shopifyResourceMatch = path.match(/^\/api\/integrations\/shopify\/(products|inventory|orders|customers|content|policies)$/);
+    const shopifyResourceMatch = path.match(/^\/api\/integrations\/shopify\/(products|inventory|orders|customers|content|policies|discounts|blogPosts|catalog)$/);
     if (shopifyResourceMatch && method === "GET") {
       const orgId = url.searchParams.get("org");
       if (!orgId) return json({ error: "org query parameter is required" }, 400);

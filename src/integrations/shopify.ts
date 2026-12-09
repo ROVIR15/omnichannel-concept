@@ -26,6 +26,7 @@ export const SHOPIFY_SCOPES = [
   "read_customers",
   "read_content",
   "read_legal_policies",
+  "read_discounts",
 ];
 
 function config() {
@@ -305,6 +306,73 @@ export async function listShopifyContent(orgId: string): Promise<ShopifyContentI
     id: b.id, kind: "blog", title: b.title, handle: b.handle, publishedAt: b.updated_at ?? null,
   }));
   return [...pageItems, ...blogItems];
+}
+
+export interface ShopifyDiscount {
+  id: number; title: string; valueType: string; value: string;
+  startsAt: string; endsAt: string | null; status: "active" | "scheduled" | "expired";
+}
+
+function discountStatus(startsAt: string, endsAt: string | null): ShopifyDiscount["status"] {
+  const now = Date.now();
+  if (new Date(startsAt).getTime() > now) return "scheduled";
+  if (endsAt && new Date(endsAt).getTime() < now) return "expired";
+  return "active";
+}
+
+export async function listShopifyDiscounts(orgId: string): Promise<ShopifyDiscount[]> {
+  const data = await adminGet<{ price_rules: any[] }>(orgId, "price_rules.json?limit=25");
+  return (data.price_rules ?? []).map((r) => ({
+    id: r.id,
+    title: r.title,
+    valueType: r.value_type,
+    value: String(r.value ?? ""),
+    startsAt: r.starts_at,
+    endsAt: r.ends_at ?? null,
+    status: discountStatus(r.starts_at, r.ends_at ?? null),
+  }));
+}
+
+export interface ShopifyBlogPost {
+  id: number; blogId: number; blogTitle: string; title: string; author: string; publishedAt: string | null;
+}
+
+export async function listShopifyBlogPosts(orgId: string): Promise<ShopifyBlogPost[]> {
+  const blogs = await adminGet<{ blogs: any[] }>(orgId, "blogs.json?limit=25&fields=id,title");
+  const perBlog = await Promise.all(
+    (blogs.blogs ?? []).map((b) =>
+      adminGet<{ articles: any[] }>(
+        orgId,
+        `blogs/${b.id}/articles.json?limit=25&fields=id,title,author,published_at`,
+      ).then((data) => (data.articles ?? []).map((a) => ({
+        id: a.id,
+        blogId: b.id,
+        blogTitle: b.title,
+        title: a.title,
+        author: a.author || "",
+        publishedAt: a.published_at ?? null,
+      }))),
+    ),
+  );
+  return perBlog.flat();
+}
+
+export interface ShopifyCatalogEntry {
+  id: number; kind: "custom" | "smart"; title: string; handle: string; updatedAt: string | null;
+}
+
+export async function listShopifyCatalog(orgId: string): Promise<ShopifyCatalogEntry[]> {
+  const [custom, smart] = await Promise.all([
+    adminGet<{ custom_collections: any[] }>(orgId, "custom_collections.json?limit=25&fields=id,title,handle,updated_at"),
+    adminGet<{ smart_collections: any[] }>(orgId, "smart_collections.json?limit=25&fields=id,title,handle,updated_at"),
+  ]);
+  const customItems: ShopifyCatalogEntry[] = (custom.custom_collections ?? []).map((c) => ({
+    id: c.id, kind: "custom", title: c.title, handle: c.handle, updatedAt: c.updated_at ?? null,
+  }));
+  const smartItems: ShopifyCatalogEntry[] = (smart.smart_collections ?? []).map((c) => ({
+    id: c.id, kind: "smart", title: c.title, handle: c.handle, updatedAt: c.updated_at ?? null,
+  }));
+  return [...customItems, ...smartItems];
 }
 
 /** Shopify's policy body is merchant-authored HTML; strip it to plain text so
