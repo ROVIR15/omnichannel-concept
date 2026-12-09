@@ -2,6 +2,7 @@
 // Note the shape of every webhook handler: verify, hand off, respond fast.
 
 import { authorize, availableUserIds, getUser, handleAuthRoutes } from "./auth";
+import { sessionToken, userForToken } from "./auth/sessions";
 import { sqlite } from "./db";
 import { initAi, type AiProtocol } from "./ai";
 import { initVoice } from "./voice";
@@ -36,6 +37,9 @@ import {
 import {
   completeShopifyOAuth,
   disconnectShopify,
+  handleShopifyCustomersDataRequest,
+  handleShopifyCustomersRedact,
+  handleShopifyShopRedact,
   listShopifyBlogPosts,
   listShopifyCatalog,
   listShopifyContent,
@@ -45,12 +49,17 @@ import {
   listShopifyOrders,
   listShopifyPolicies,
   listShopifyProducts,
+  normalizeShopDomain,
+  shopifyApiSecret,
   shopifyConnectionStatus,
   shopifyConnectUrl,
+  verifyHmac as verifyShopifyHmac,
+  verifyShopifyWebhookHmac,
 } from "./integrations/shopify";
 import {
   accountByExternal, createOrg, deleteAccount, deleteOrg, getAccount, listAccounts,
   listOrgs, renameOrg, updateAccountConnection, upsertAccount, consumeGmailOAuthState, consumeOutlookOAuthState,
+  shopifyConnectionByDomain,
 } from "./store";
 import type { Attachment, ChannelAccount, ChannelType, WebhookRequest } from "./types";
 
@@ -298,6 +307,44 @@ async function handleTwilioWhatsappWebhook(req: Request, url: URL) {
   return ok();
 }
 
+/** Shopify's mandatory GDPR webhooks (customers/data_request, customers/redact,
+ *  shop/redact). All three post to the same URL and distinguish themselves
+ *  via X-Shopify-Topic — Shopify's app review requires this single endpoint
+ *  to exist and to 401 a bad signature. */
+async function handleShopifyComplianceWebhook(req: Request): Promise<Response> {
+  const rawBody = await req.text();
+  const apiSecret = shopifyApiSecret();
+  const hmacHeader = req.headers.get("x-shopify-hmac-sha256");
+  if (!apiSecret || !verifyShopifyWebhookHmac(rawBody, hmacHeader, apiSecret)) {
+    console.warn(`[shopify] compliance webhook signature rejected — topic=${req.headers.get("x-shopify-topic")}`);
+    return new Response("invalid signature", { status: 401 });
+  }
+
+  const topic = req.headers.get("x-shopify-topic");
+  let payload: any;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch (err) {
+    console.error(`[shopify] compliance webhook payload parse failed — topic=${topic}`, err);
+    return new Response("ok", { status: 200 });
+  }
+
+  switch (topic) {
+    case "customers/data_request":
+      handleShopifyCustomersDataRequest(payload);
+      break;
+    case "customers/redact":
+      handleShopifyCustomersRedact(payload);
+      break;
+    case "shop/redact":
+      handleShopifyShopRedact(payload);
+      break;
+    default:
+      console.warn(`[shopify] compliance webhook unknown topic=${topic}`);
+  }
+  return new Response("ok", { status: 200 });
+}
+
 const server = Bun.serve({
   port: PORT,
   // The AI call assistant's socket (Twilio ConversationRelay).
@@ -325,6 +372,50 @@ const server = Bun.serve({
     const voiceRes = await voice.handle(req, url, user);
     if (voiceRes) return voiceRes;
 
+    // Shopify's install/reinstall entry point: it redirects the merchant's
+    // browser to the app's application_url (this bare root) with ?shop=&hmac=
+    // when they add the app from the Shopify admin — no typed domain, Shopify
+    // supplies it. We only know which org to resume into when this shop was
+    // connected before; a store never linked to a Patina org has no self-serve
+    // answer here yet (that's shopify.html's manual-entry field) — point the
+    // merchant at a human instead of asking them to type anything.
+    if (path === "/" && method === "GET" && url.searchParams.has("shop") && url.searchParams.has("hmac")) {
+      const shop = url.searchParams.get("shop") ?? "";
+      const apiSecret = shopifyApiSecret();
+      if (!apiSecret || !verifyShopifyHmac(url.searchParams, apiSecret)) {
+        return new Response("invalid request", { status: 401 });
+      }
+      let normalized: string;
+      try {
+        normalized = normalizeShopDomain(shop);
+      } catch {
+        return new Response("invalid shop domain", { status: 400 });
+      }
+      const existing = shopifyConnectionByDomain(normalized);
+      if (existing) return redirect(shopifyConnectUrl(existing.org_id, normalized));
+      return new Response(
+        "This store isn't connected to a Patina organisation yet. Ask your Patina admin to connect it from the Shopify settings page in their console.",
+        { status: 200, headers: { "content-type": "text/plain" } },
+      );
+    }
+
+    // Public landing page for an OAuth completion with no Patina session —
+    // see the "/" and "/api/integrations/shopify/callback" handlers above.
+    if (path === "/shopify/connected" && method === "GET") {
+      const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      const shop = esc(url.searchParams.get("shop") ?? "your store");
+      const error = url.searchParams.get("shopify_error");
+      const body = error
+        ? `<h1>Couldn't connect</h1><p>${esc(error)}</p>`
+        : `<h1>${shop} is connected</h1><p>Sign in to your Patina organisation to manage it.</p>`;
+      return new Response(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Shopify — Patina</title></head>` +
+        `<body style="font:16px system-ui;max-width:32rem;margin:4rem auto;padding:0 1rem">` +
+        `${body}<p><a href="/login">Sign in to Patina</a></p></body></html>`,
+        { headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    }
+
     // --- Pages ----------------------------------------------------------
     if (path === "/login") return page("login.html");
     if (path === "/" || path === "/settings" || path === "/console") return page("index.html");
@@ -344,6 +435,7 @@ const server = Bun.serve({
     if (path === "/webhooks/line") return handleWebhook("line", req, url);
     if (path === "/webhooks/email") return handleWebhook("email", req, url);
     if (path === "/webhooks/twilio/whatsapp" && method === "POST") return handleTwilioWhatsappWebhook(req, url);
+    if (path === "/webhooks/shopify/compliance" && method === "POST") return handleShopifyComplianceWebhook(req);
 
     // --- Organisations --------------------------------------------------
     if (path === "/api/orgs" && method === "GET") {
@@ -652,7 +744,14 @@ const server = Bun.serve({
     }
 
     if (path === "/api/integrations/shopify/callback" && method === "GET") {
-      const destination = new URL("/shopify", url.origin);
+      // Who lands here varies: an admin already signed into the console
+      // (the self-serve "Connect with Shopify" flow) can go straight back to
+      // /shopify, which requires that same session. A merchant arriving via
+      // Shopify's own install/reinstall redirect (src/index.ts's "/" handler
+      // above) has no Patina session at all — /shopify would just bounce them
+      // into a login wall, so they get a public confirmation page instead.
+      const signedIn = Boolean(userForToken(sessionToken(req)));
+      const destination = new URL(signedIn ? "/shopify" : "/shopify/connected", url.origin);
       const oauthError = url.searchParams.get("error");
       if (oauthError) {
         destination.searchParams.set("shopify_error", oauthError);
@@ -660,7 +759,8 @@ const server = Bun.serve({
       }
       try {
         const r = await completeShopifyOAuth(url.searchParams.get("state") ?? "", url.searchParams);
-        destination.searchParams.set("org", r.orgId);
+        destination.searchParams.set("shop", r.shopDomain);
+        if (signedIn) destination.searchParams.set("org", r.orgId);
         destination.searchParams.set("shopify", "connected");
       } catch (error: unknown) {
         destination.searchParams.set(
@@ -908,4 +1008,4 @@ const server = Bun.serve({
 console.log(`omnichannel concept listening on http://localhost:${server.port}`);
 console.log(`  console  → http://localhost:${server.port}/`);
 console.log(`  inbox    → http://localhost:${server.port}/inbox`);
-console.log(`  webhooks → /webhooks/meta  /webhooks/line  /webhooks/email  /webhooks/twilio/whatsapp`);
+console.log(`  webhooks → /webhooks/meta  /webhooks/line  /webhooks/email  /webhooks/twilio/whatsapp  /webhooks/shopify/compliance`);
