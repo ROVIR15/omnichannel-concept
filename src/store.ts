@@ -364,3 +364,11 @@ export function updateShopifyTokens(input: {
 export function deleteShopifyConnection(orgId: string): void {
   q("DELETE FROM shopify_connections WHERE org_id = ?").run(orgId);
 }
+
+export function shopifyConnectionByDomain(shopDomain: string): ShopifyConnection | null {
+  return q<ShopifyConnection>("SELECT * FROM shopify_connections WHERE shop_domain = ?").get(shopDomain);
+}
+
+export function deleteShopifyConnectionByDomain(shopDomain: string): void {
+  q("DELETE FROM shopify_connections WHERE shop_domain = ?").run(shopDomain);
+}

@@ -259,6 +259,7 @@
             <li><code>read_customers</code> — customer profiles and order attribution</li>
             <li><code>read_content</code> — pages, blogs and blog articles</li>
             <li><code>read_legal_policies</code> — store policies (refund, privacy, terms)</li>
+            <li><code>read_discounts</code> — price rules and discount codes</li>
           </ul>
         </div>
 
@@ -360,16 +361,45 @@
           { key: 'totalInventory', label: 'In stock', num: true, render: p => `<span class="stock ${p.totalInventory <= 0 ? 'low' : ''}">${esc(p.totalInventory)}</span>` },
         ]
       },
-      // inventory: {
-      //   label: 'Inventory', columns: [
-      //     { key: 'locationName', label: 'Location' }, { key: 'inventoryItemId', label: 'Inventory item' },
-      //     { key: 'available', label: 'Available', num: true },
-      //   ]
-      // },
+      inventory: {
+        label: 'Inventory', columns: [
+          { key: 'locationName', label: 'Location' }, { key: 'inventoryItemId', label: 'Inventory item' },
+          { key: 'available', label: 'Available', num: true, render: p => `<span class="stock ${(p.available ?? 0) <= 0 ? 'low' : ''}">${esc(p.available ?? 0)}</span>` },
+        ]
+      },
+      catalog: {
+        label: 'Catalog', columns: [
+          { key: 'title', label: 'Collection' }, { key: 'kind', label: 'Type' }, { key: 'handle', label: 'Handle' },
+          { key: 'updatedAt', label: 'Updated', fmt: v => v ? new Date(v).toLocaleDateString() : '—' },
+        ]
+      },
+      discounts: {
+        label: 'Discounts', columns: [
+          { key: 'title', label: 'Title' },
+          { key: 'status', label: 'Status', render: p => `<span class="pill ${p.status === 'active' ? 'active' : 'draft'}">${esc(p.status)}</span>` },
+          { key: 'value', label: 'Value', num: true, render: p => p.valueType === 'percentage' ? `${esc(p.value).replace('-', '')}%` : `$${esc(p.value).replace('-', '')}` },
+          { key: 'startsAt', label: 'Starts', fmt: v => new Date(v).toLocaleDateString() },
+          { key: 'endsAt', label: 'Ends', fmt: v => v ? new Date(v).toLocaleDateString() : '—' },
+        ]
+      },
+      blogPosts: {
+        label: 'Blog posts', columns: [
+          { key: 'title', label: 'Title' }, { key: 'blogTitle', label: 'Blog' }, { key: 'author', label: 'Author' },
+          { key: 'publishedAt', label: 'Published', fmt: v => v ? new Date(v).toLocaleDateString() : '—' },
+        ]
+      },
       orders: {
         label: 'Orders', columns: [
           { key: 'name', label: 'Order' }, { key: 'customerName', label: 'Customer' },
           { key: 'financialStatus', label: 'Payment' }, { key: 'fulfillmentStatus', label: 'Fulfillment' },
+          {
+            key: 'tracking', label: 'Tracking',
+            render: p => (p.tracking || []).length
+              ? p.tracking.map(t => t.url
+                ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.number || t.company || 'track')}</a>`
+                : esc([t.company, t.number].filter(Boolean).join(' ') || '—')).join('<br>')
+              : '—',
+          },
           { key: 'totalPrice', label: 'Total', num: true }, { key: 'createdAt', label: 'Placed', fmt: v => new Date(v).toLocaleString() },
         ]
       },
