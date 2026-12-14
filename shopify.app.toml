@@ -1,0 +1,25 @@
+# Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
+
+client_id = "2ccf86c2d0fa774c26ab8eed98552e7e"
+application_url = "http://app.patinacx.ai/"
+embedded = false
+name = "Patina by DeltaHQ"
+
+[webhooks]
+api_version = "2026-10"
+
+[webhooks.privacy_compliance]
+customer_deletion_url = "https://dozygiwtbuqgshwmilon.supabase.co/functions/v1/shopify-compliance-webhook"
+customer_data_request_url = "https://dozygiwtbuqgshwmilon.supabase.co/functions/v1/shopify-compliance-webhook"
+shop_deletion_url = "https://dozygiwtbuqgshwmilon.supabase.co/functions/v1/shopify-compliance-webhook"
+
+[access_scopes]
+# Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
+scopes = "read_products,read_inventory,read_locations,read_orders,read_customers,read_content,read_legal_policies,read_discounts"
+optional_scopes = [ ]
+use_legacy_install_flow = false
+
+[auth]
+redirect_urls = [
+  "https://dozygiwtbuqgshwmilon.supabase.co/functions/v1/shopify-oauth-callback",
+]

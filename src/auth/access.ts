@@ -70,7 +70,7 @@ const RULES: Rule[] = [
 ];
 
 /** Reachable without signing in. */
-export function isPublic(path: string, method: string): boolean {
+export function isPublic(path: string, method: string, search: URLSearchParams): boolean {
   return path === "/health"
     || path === "/login"
     || path === "/web/shell.css"
@@ -83,7 +83,17 @@ export function isPublic(path: string, method: string): boolean {
     // (tunnel host rotation, long consent screens). The single-use state this
     // app minted, plus Shopify's own HMAC on the query string, already prove
     // who this is — the session is not what's guarding this request.
-    || (method === "GET" && path === "/api/integrations/shopify/callback");
+    || (method === "GET" && path === "/api/integrations/shopify/callback")
+    // Shopify hits the app's application_url (the bare root) with ?shop=&hmac=
+    // to start an install/reinstall — no session exists yet. Shopify's HMAC on
+    // the query string authenticates this request, same as the callback. A
+    // plain, param-less visit to "/" still requires sign-in.
+    || (method === "GET" && path === "/" && search.has("shop") && search.has("hmac"))
+    // Landing page for an OAuth completion that didn't come from a signed-in
+    // admin's browser (the Shopify-initiated reinstall path above) — confirms
+    // the connection instead of bouncing a merchant with no Patina account
+    // into a login wall.
+    || (method === "GET" && path === "/shopify/connected");
 }
 
 function ruleFor(method: string, path: string): Rule | undefined {
@@ -138,7 +148,7 @@ const redirectTo = (to: string) => ({
 export async function authorize(req: Request, url: URL): Promise<AuthResult> {
   const path = url.pathname;
   const method = req.method;
-  if (isPublic(path, method)) return { ok: true, user: null, token: null };
+  if (isPublic(path, method, url.searchParams)) return { ok: true, user: null, token: null };
 
   const token = sessionToken(req);
   const user = userForToken(token);

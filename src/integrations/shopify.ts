@@ -8,6 +8,7 @@ import {
   consumeShopifyOAuthState,
   createShopifyOAuthState,
   deleteShopifyConnection,
+  deleteShopifyConnectionByDomain,
   getOrg,
   shopifyConnection,
   updateShopifyTokens,
@@ -26,6 +27,7 @@ export const SHOPIFY_SCOPES = [
   "read_customers",
   "read_content",
   "read_legal_policies",
+  "read_discounts",
 ];
 
 function config() {
@@ -34,6 +36,10 @@ function config() {
     apiSecret: appSetting("shopify_api_secret"),
     redirectUri: appSetting("shopify_oauth_redirect_uri"),
   };
+}
+
+export function shopifyApiSecret(): string | undefined {
+  return config().apiSecret;
 }
 
 function requiredConfig() {
@@ -84,9 +90,9 @@ export function shopifyConnectUrl(orgId: string, shopInput: string): string {
   return `https://${shop}/admin/oauth/authorize?${params}`;
 }
 
-/** Shopify signs every callback query string with the app secret; a request
- *  without a valid signature did not come from Shopify. */
-function verifyHmac(params: URLSearchParams, apiSecret: string): boolean {
+/** Shopify signs every callback and install-ping query string with the app
+ *  secret; a request without a valid signature did not come from Shopify. */
+export function verifyHmac(params: URLSearchParams, apiSecret: string): boolean {
   const hmac = params.get("hmac");
   if (!hmac) return false;
   const message = [...params.entries()]
@@ -98,6 +104,58 @@ function verifyHmac(params: URLSearchParams, apiSecret: string): boolean {
   const a = Buffer.from(digest);
   const b = Buffer.from(hmac);
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// ---------------------------------------------------------------------------
+// Mandatory GDPR compliance webhooks (customers/data_request, customers/redact,
+// shop/redact). Shopify requires every public app to expose these and 401 on a
+// bad signature, 200 otherwise — see
+// https://shopify.dev/docs/apps/build/compliance/privacy-law-compliance
+// ---------------------------------------------------------------------------
+
+/** Webhook deliveries are signed over the raw request body (base64), unlike
+ *  the OAuth callback's querystring signature in verifyHmac() above. */
+export function verifyShopifyWebhookHmac(rawBody: string, hmacHeader: string | null, apiSecret: string): boolean {
+  if (!hmacHeader) return false;
+  const digest = createHmac("sha256", apiSecret).update(rawBody, "utf8").digest("base64");
+  const a = Buffer.from(digest);
+  const b = Buffer.from(hmacHeader);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+interface ShopifyCustomersDataRequestPayload {
+  shop_id: number; shop_domain: string;
+  customer: { id: number; email?: string; phone?: string };
+  orders_requested?: number[];
+}
+
+interface ShopifyCustomersRedactPayload {
+  shop_id: number; shop_domain: string;
+  customer: { id: number; email?: string; phone?: string };
+  orders_to_redact?: number[];
+}
+
+interface ShopifyShopRedactPayload {
+  shop_id: number; shop_domain: string;
+}
+
+/** We hold no local copy of Shopify customer data — orders/customers are read
+ *  live from the Admin API and never persisted — so there is nothing to
+ *  compile here. Logged for an auditable paper trail of the request. */
+export function handleShopifyCustomersDataRequest(payload: ShopifyCustomersDataRequestPayload): void {
+  console.log(`[shopify] customers/data_request shop=${payload.shop_domain} customer=${payload.customer?.id}`);
+}
+
+/** Same reasoning as the data request: no local customer PII to erase. */
+export function handleShopifyCustomersRedact(payload: ShopifyCustomersRedactPayload): void {
+  console.log(`[shopify] customers/redact shop=${payload.shop_domain} customer=${payload.customer?.id}`);
+}
+
+/** Sent 48 hours after a store uninstalls the app. The connection row holds
+ *  the only data we keep about the shop, so dropping it satisfies the erasure. */
+export function handleShopifyShopRedact(payload: ShopifyShopRedactPayload): void {
+  deleteShopifyConnectionByDomain(payload.shop_domain);
+  console.log(`[shopify] shop/redact shop=${payload.shop_domain}`);
 }
 
 interface AccessTokenResponse {
@@ -186,16 +244,26 @@ async function freshShopifyConnection(orgId: string) {
   });
 }
 
-async function adminGet<T>(orgId: string, path: string): Promise<T> {
+/** All store reads go through the GraphQL Admin API — the REST Admin API is
+ *  legacy (Oct 2024) and disallowed for new public apps (Apr 2025). */
+async function adminGraphql<T>(orgId: string, query: string, variables?: Record<string, unknown>): Promise<T> {
   const connection = await freshShopifyConnection(orgId);
-  const response = await fetch(`https://${connection.shop_domain}/admin/api/${API_VERSION}/${path}`, {
-    headers: { "X-Shopify-Access-Token": connection.access_token },
+  const response = await fetch(`https://${connection.shop_domain}/admin/api/${API_VERSION}/graphql.json`, {
+    method: "POST",
+    headers: { "X-Shopify-Access-Token": connection.access_token, "content-type": "application/json" },
+    body: JSON.stringify({ query, variables }),
   });
   const json: any = await response.json().catch(() => ({}));
-  if (!response.ok) {
+  if (!response.ok || json.errors) {
     throw new Error(json.errors ? JSON.stringify(json.errors) : `Shopify API error (HTTP ${response.status})`);
   }
-  return json as T;
+  return json.data as T;
+}
+
+/** GraphQL ids are global (gid://shopify/Product/123); the UI keys off the
+ *  trailing numeric id the REST API used to return directly. */
+function idFromGid(gid: string): number {
+  return Number(gid.split("/").pop());
 }
 
 export interface ShopifyProduct {
@@ -204,46 +272,74 @@ export interface ShopifyProduct {
   variantCount: number; totalInventory: number;
 }
 
+const PRODUCTS_QUERY = `
+  query ListProducts {
+    products(first: 25) {
+      edges {
+        node {
+          id title status vendor productType
+          featuredMedia { preview { image { url } } }
+          totalInventory
+          priceRangeV2 { minVariantPrice { amount } maxVariantPrice { amount } }
+          variants(first: 250) { edges { node { id } } }
+        }
+      }
+    }
+  }
+`;
+
 export async function listShopifyProducts(orgId: string): Promise<ShopifyProduct[]> {
-  const data = await adminGet<{ products: any[] }>(
-    orgId,
-    "products.json?limit=25&fields=id,title,status,vendor,product_type,image,variants",
-  );
-  return (data.products ?? []).map((p) => {
-    const prices = (p.variants ?? []).map((v: any) => Number(v.price ?? 0));
-    return {
-      id: p.id,
-      title: p.title,
-      status: p.status,
-      vendor: p.vendor || "",
-      productType: p.product_type || "",
-      imageUrl: p.image?.src ?? null,
-      minPrice: prices.length ? Math.min(...prices).toFixed(2) : "0.00",
-      maxPrice: prices.length ? Math.max(...prices).toFixed(2) : "0.00",
-      variantCount: (p.variants ?? []).length,
-      totalInventory: (p.variants ?? []).reduce((sum: number, v: any) => sum + (v.inventory_quantity ?? 0), 0),
-    };
-  });
+  const data = await adminGraphql<{ products: { edges: { node: any }[] } }>(orgId, PRODUCTS_QUERY);
+  return data.products.edges.map(({ node: p }) => ({
+    id: idFromGid(p.id),
+    title: p.title,
+    status: String(p.status ?? "").toLowerCase(),
+    vendor: p.vendor || "",
+    productType: p.productType || "",
+    imageUrl: p.featuredMedia?.preview?.image?.url ?? null,
+    minPrice: Number(p.priceRangeV2?.minVariantPrice?.amount ?? 0).toFixed(2),
+    maxPrice: Number(p.priceRangeV2?.maxVariantPrice?.amount ?? 0).toFixed(2),
+    variantCount: p.variants.edges.length,
+    totalInventory: p.totalInventory ?? 0,
+  }));
 }
 
 export interface ShopifyInventoryLevel {
   locationId: number; locationName: string; inventoryItemId: number; available: number | null;
 }
 
+const LOCATIONS_QUERY = `
+  query ListLocations {
+    locations(first: 10) { edges { node { id name } } }
+  }
+`;
+
+const INVENTORY_LEVELS_QUERY = `
+  query InventoryLevels($id: ID!) {
+    location(id: $id) {
+      inventoryLevels(first: 25) {
+        edges { node { item { id } quantities(names: ["available"]) { name quantity } } }
+      }
+    }
+  }
+`;
+
 export async function listShopifyInventory(orgId: string): Promise<ShopifyInventoryLevel[]> {
-  const locations = await adminGet<{ locations: any[] }>(orgId, "locations.json?limit=10");
+  const locationData = await adminGraphql<{ locations: { edges: { node: { id: string; name: string } }[] } }>(
+    orgId, LOCATIONS_QUERY,
+  );
   const levels: ShopifyInventoryLevel[] = [];
-  for (const location of locations.locations ?? []) {
-    const data = await adminGet<{ inventory_levels: any[] }>(
-      orgId,
-      `inventory_levels.json?location_ids=${location.id}&limit=25`,
+  for (const { node: location } of locationData.locations.edges) {
+    const data = await adminGraphql<{ location: { inventoryLevels: { edges: { node: any }[] } } | null }>(
+      orgId, INVENTORY_LEVELS_QUERY, { id: location.id },
     );
-    for (const level of data.inventory_levels ?? []) {
+    for (const { node: level } of data.location?.inventoryLevels.edges ?? []) {
+      const available = level.quantities.find((q: any) => q.name === "available")?.quantity ?? null;
       levels.push({
-        locationId: location.id,
+        locationId: idFromGid(location.id),
         locationName: location.name,
-        inventoryItemId: level.inventory_item_id,
-        available: level.available ?? null,
+        inventoryItemId: idFromGid(level.item.id),
+        available,
       });
     }
   }
@@ -253,21 +349,40 @@ export async function listShopifyInventory(orgId: string): Promise<ShopifyInvent
 export interface ShopifyOrder {
   id: number; name: string; createdAt: string; financialStatus: string;
   fulfillmentStatus: string; totalPrice: string; customerName: string;
+  tracking: { company: string | null; number: string | null; url: string | null }[];
 }
 
+const ORDERS_QUERY = `
+  query ListOrders {
+    orders(first: 25, sortKey: CREATED_AT, reverse: true) {
+      edges {
+        node {
+          id name createdAt
+          displayFinancialStatus displayFulfillmentStatus
+          totalPriceSet { shopMoney { amount } }
+          customer { firstName lastName }
+          fulfillments(first: 5) { trackingInfo(first: 5) { company number url } }
+        }
+      }
+    }
+  }
+`;
+
 export async function listShopifyOrders(orgId: string): Promise<ShopifyOrder[]> {
-  const data = await adminGet<{ orders: any[] }>(
-    orgId,
-    "orders.json?status=any&limit=25&fields=id,name,created_at,financial_status,fulfillment_status,total_price,customer",
-  );
-  return (data.orders ?? []).map((o) => ({
-    id: o.id,
+  const data = await adminGraphql<{ orders: { edges: { node: any }[] } }>(orgId, ORDERS_QUERY);
+  return data.orders.edges.map(({ node: o }) => ({
+    id: idFromGid(o.id),
     name: o.name,
-    createdAt: o.created_at,
-    financialStatus: o.financial_status || "",
-    fulfillmentStatus: o.fulfillment_status || "unfulfilled",
-    totalPrice: o.total_price || "0.00",
-    customerName: o.customer ? `${o.customer.first_name ?? ""} ${o.customer.last_name ?? ""}`.trim() : "",
+    createdAt: o.createdAt,
+    financialStatus: String(o.displayFinancialStatus ?? "").toLowerCase(),
+    fulfillmentStatus: o.displayFulfillmentStatus ? String(o.displayFulfillmentStatus).toLowerCase() : "unfulfilled",
+    totalPrice: Number(o.totalPriceSet?.shopMoney?.amount ?? 0).toFixed(2),
+    customerName: o.customer ? `${o.customer.firstName ?? ""} ${o.customer.lastName ?? ""}`.trim() : "",
+    tracking: (o.fulfillments ?? []).flatMap((f: any) => f.trackingInfo ?? []).map((t: any) => ({
+      company: t.company || null,
+      number: t.number || null,
+      url: t.url || null,
+    })),
   }));
 }
 
@@ -275,17 +390,27 @@ export interface ShopifyCustomer {
   id: number; name: string; email: string; ordersCount: number; totalSpent: string;
 }
 
+const CUSTOMERS_QUERY = `
+  query ListCustomers {
+    customers(first: 25) {
+      edges {
+        node {
+          id firstName lastName numberOfOrders amountSpent { amount }
+          defaultEmailAddress { emailAddress }
+        }
+      }
+    }
+  }
+`;
+
 export async function listShopifyCustomers(orgId: string): Promise<ShopifyCustomer[]> {
-  const data = await adminGet<{ customers: any[] }>(
-    orgId,
-    "customers.json?limit=25&fields=id,first_name,last_name,email,orders_count,total_spent",
-  );
-  return (data.customers ?? []).map((c) => ({
-    id: c.id,
-    name: `${c.first_name ?? ""} ${c.last_name ?? ""}`.trim() || "(no name)",
-    email: c.email || "",
-    ordersCount: c.orders_count ?? 0,
-    totalSpent: c.total_spent || "0.00",
+  const data = await adminGraphql<{ customers: { edges: { node: any }[] } }>(orgId, CUSTOMERS_QUERY);
+  return data.customers.edges.map(({ node: c }) => ({
+    id: idFromGid(c.id),
+    name: `${c.firstName ?? ""} ${c.lastName ?? ""}`.trim() || "(no name)",
+    email: c.defaultEmailAddress?.emailAddress || "",
+    ordersCount: Number(c.numberOfOrders ?? 0),
+    totalSpent: Number(c.amountSpent?.amount ?? 0).toFixed(2),
   }));
 }
 
@@ -293,18 +418,152 @@ export interface ShopifyContentItem {
   id: number; kind: "page" | "blog"; title: string; handle: string; publishedAt: string | null;
 }
 
+const CONTENT_QUERY = `
+  query ListContent {
+    pages(first: 25) { edges { node { id title handle publishedAt } } }
+    blogs(first: 25) { edges { node { id title handle } } }
+  }
+`;
+
 export async function listShopifyContent(orgId: string): Promise<ShopifyContentItem[]> {
-  const [pages, blogs] = await Promise.all([
-    adminGet<{ pages: any[] }>(orgId, "pages.json?limit=25&fields=id,title,handle,published_at"),
-    adminGet<{ blogs: any[] }>(orgId, "blogs.json?limit=25&fields=id,title,handle,updated_at"),
-  ]);
-  const pageItems: ShopifyContentItem[] = (pages.pages ?? []).map((p) => ({
-    id: p.id, kind: "page", title: p.title, handle: p.handle, publishedAt: p.published_at ?? null,
+  const data = await adminGraphql<{
+    pages: { edges: { node: any }[] }; blogs: { edges: { node: any }[] };
+  }>(orgId, CONTENT_QUERY);
+  const pageItems: ShopifyContentItem[] = data.pages.edges.map(({ node: p }) => ({
+    id: idFromGid(p.id), kind: "page", title: p.title, handle: p.handle, publishedAt: p.publishedAt ?? null,
   }));
-  const blogItems: ShopifyContentItem[] = (blogs.blogs ?? []).map((b) => ({
-    id: b.id, kind: "blog", title: b.title, handle: b.handle, publishedAt: b.updated_at ?? null,
+  // Blog has no updatedAt/publishedAt field in the Admin GraphQL API.
+  const blogItems: ShopifyContentItem[] = data.blogs.edges.map(({ node: b }) => ({
+    id: idFromGid(b.id), kind: "blog", title: b.title, handle: b.handle, publishedAt: null,
   }));
   return [...pageItems, ...blogItems];
+}
+
+export interface ShopifyDiscount {
+  id: number; title: string; valueType: string; value: string;
+  startsAt: string; endsAt: string | null; status: "active" | "scheduled" | "expired";
+}
+
+function discountStatus(startsAt: string, endsAt: string | null): ShopifyDiscount["status"] {
+  const now = Date.now();
+  if (new Date(startsAt).getTime() > now) return "scheduled";
+  if (endsAt && new Date(endsAt).getTime() < now) return "expired";
+  return "active";
+}
+
+// Covers the two most common discount shapes (basic + free shipping, code or
+// automatic); BOGO (Bxgy) discounts fall through to the generic branch below.
+const DISCOUNTS_QUERY = `
+  query ListDiscounts {
+    discountNodes(first: 25) {
+      edges {
+        node {
+          id
+          discount {
+            __typename
+            ... on DiscountCodeBasic {
+              title startsAt endsAt
+              customerGets { value { __typename ... on DiscountPercentage { percentage } ... on DiscountAmount { amount { amount } } } }
+            }
+            ... on DiscountAutomaticBasic {
+              title startsAt endsAt
+              customerGets { value { __typename ... on DiscountPercentage { percentage } ... on DiscountAmount { amount { amount } } } }
+            }
+            ... on DiscountCodeFreeShipping { title startsAt endsAt }
+            ... on DiscountAutomaticFreeShipping { title startsAt endsAt }
+          }
+        }
+      }
+    }
+  }
+`;
+
+function discountValue(discount: any): { valueType: string; value: string } {
+  const value = discount.customerGets?.value;
+  if (value?.__typename === "DiscountPercentage") {
+    return { valueType: "percentage", value: (Number(value.percentage) * 100).toFixed(1) };
+  }
+  if (value?.__typename === "DiscountAmount") {
+    return { valueType: "fixed_amount", value: Number(value.amount?.amount ?? 0).toFixed(2) };
+  }
+  if (discount.__typename === "DiscountCodeFreeShipping" || discount.__typename === "DiscountAutomaticFreeShipping") {
+    return { valueType: "free_shipping", value: "0.00" };
+  }
+  return { valueType: "unknown", value: "—" };
+}
+
+export async function listShopifyDiscounts(orgId: string): Promise<ShopifyDiscount[]> {
+  const data = await adminGraphql<{ discountNodes: { edges: { node: any }[] } }>(orgId, DISCOUNTS_QUERY);
+  return data.discountNodes.edges
+    .filter(({ node }) => node.discount?.title)
+    .map(({ node }) => {
+      const { discount } = node;
+      return {
+        id: idFromGid(node.id),
+        title: discount.title,
+        ...discountValue(discount),
+        startsAt: discount.startsAt,
+        endsAt: discount.endsAt ?? null,
+        status: discountStatus(discount.startsAt, discount.endsAt ?? null),
+      };
+    });
+}
+
+export interface ShopifyBlogPost {
+  id: number; blogId: number; blogTitle: string; title: string; author: string; publishedAt: string | null;
+}
+
+const BLOG_POSTS_QUERY = `
+  query ListBlogPosts {
+    blogs(first: 25) {
+      edges {
+        node {
+          id title
+          articles(first: 25) { edges { node { id title author { name } publishedAt } } }
+        }
+      }
+    }
+  }
+`;
+
+export async function listShopifyBlogPosts(orgId: string): Promise<ShopifyBlogPost[]> {
+  const data = await adminGraphql<{ blogs: { edges: { node: any }[] } }>(orgId, BLOG_POSTS_QUERY);
+  return data.blogs.edges.flatMap(({ node: b }) =>
+    b.articles.edges.map(({ node: a }: { node: any }) => ({
+      id: idFromGid(a.id),
+      blogId: idFromGid(b.id),
+      blogTitle: b.title,
+      title: a.title,
+      author: a.author?.name || "",
+      publishedAt: a.publishedAt ?? null,
+    })),
+  );
+}
+
+export interface ShopifyCatalogEntry {
+  id: number; kind: "custom" | "smart"; title: string; handle: string; updatedAt: string | null;
+}
+
+// A collection with a rule-based source ("CollectionConditionsSource") is
+// "smart" (auto-populated); one with only manual sources is "custom" — REST's
+// two separate resources collapse into this one distinction.
+const CATALOG_QUERY = `
+  query ListCollections {
+    collections(first: 50) {
+      edges { node { id title handle updatedAt sources { __typename } } }
+    }
+  }
+`;
+
+export async function listShopifyCatalog(orgId: string): Promise<ShopifyCatalogEntry[]> {
+  const data = await adminGraphql<{ collections: { edges: { node: any }[] } }>(orgId, CATALOG_QUERY);
+  return data.collections.edges.map(({ node: c }) => ({
+    id: idFromGid(c.id),
+    kind: c.sources?.some((s: any) => s.__typename === "CollectionConditionsSource") ? "smart" : "custom",
+    title: c.title,
+    handle: c.handle,
+    updatedAt: c.updatedAt ?? null,
+  }));
 }
 
 /** Shopify's policy body is merchant-authored HTML; strip it to plain text so
@@ -331,12 +590,18 @@ export interface ShopifyPolicy {
   title: string; url: string; body: string; updatedAt: string | null;
 }
 
+const POLICIES_QUERY = `
+  query ListPolicies {
+    shop { shopPolicies { title body url updatedAt } }
+  }
+`;
+
 export async function listShopifyPolicies(orgId: string): Promise<ShopifyPolicy[]> {
-  const data = await adminGet<{ policies: any[] }>(orgId, "policies.json");
-  return (data.policies ?? []).map((p) => ({
+  const data = await adminGraphql<{ shop: { shopPolicies: any[] } }>(orgId, POLICIES_QUERY);
+  return (data.shop.shopPolicies ?? []).map((p) => ({
     title: p.title,
     url: p.url || "",
     body: htmlToPlainText(p.body || ""),
-    updatedAt: p.updated_at ?? null,
+    updatedAt: p.updatedAt ?? null,
   }));
 }
